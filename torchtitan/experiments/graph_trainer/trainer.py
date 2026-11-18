@@ -20,6 +20,7 @@ from torchtitan.distributed.accelerator_graph import (
     wrap_fwd_bwd_with_accelerator_graph,
 )
 from torchtitan.experiments.graph_trainer.configs import GraphTrainerCompileConfig
+from torchtitan.experiments.graph_trainer.fsdp_patterns import uses_flex_shard
 from torchtitan.experiments.graph_trainer.graph_pp.pipeline import (
     make_spmd_graph_runtime,
 )
@@ -38,7 +39,6 @@ from torchtitan.models.common.linear import Linear
 from torchtitan.observability import structured_logger as sl
 from torchtitan.trainer import Trainer
 from torchtitan.training_engine import LossAndMetrics, TrainingEngine
-
 
 logger = logging.getLogger(__name__)
 
@@ -104,6 +104,17 @@ class GraphTrainingEngine(TrainingEngine):
         if not self.parallelism_context.pp_enabled:
             kwargs["training"] = self.config.training
         return kwargs
+
+    def _initialize_optim(self) -> None:
+        super()._initialize_optim()
+        if self.config.checkpointer is not None and uses_flex_shard(
+            self.config.parallelism
+        ):
+            from flex_shard import register_optimizer_checkpoint_hook
+
+            model_parts = torch.nn.ModuleList(self.model_parts)
+            for optimizer in self.optim.optimizers.optimizers:
+                register_optimizer_checkpoint_hook(optimizer, model_parts)
 
     def _initialize_forward_backward(self) -> None:
         if self.config.parallelism.fsdp_defer_gradient_reduction:
