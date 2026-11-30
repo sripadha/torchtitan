@@ -5,5 +5,5 @@
 # LICENSE file in the root directory of this source tree.
 
 """RL data movement between actors: the trainer's model state dict to the
-generators, prompt image files over Monarch RDMA (`rdma_object.py`), and rollout groups
-by RDMA handle over torch transport (`torch_transport_rdma.py`)."""
+generators, and rollout groups and prompt image files that stay in the rollout workers,
+read by RDMA handle over torch transport (`torch_transport_rdma.py`)."""

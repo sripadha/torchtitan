@@ -117,17 +117,11 @@ def test_rollout_group_buffers_keep_large_groups_and_reuse_released_buffers() ->
     )
 
     _, small = group_buffers.serialize(replace(_group(group_size=1), group_id=5))
-    rollout_group_metadata, handle = group_buffers.serialize(group)
+    _, handle = group_buffers.serialize(group)
 
     assert isinstance(small, SerializedRolloutGroup)
     assert isinstance(handle, SerializedRolloutGroupHandle) and handle.group_id == 3
-    metrics = {
-        metric.key: metric.value for metric in rollout_group_metadata.group.metrics
-    }
-    assert metrics["rollout_worker/pool_registrations"].value == 1
-    assert (
-        metrics["rollout_worker/pool_bytes_in_use"].value == owner.pool.registered_bytes
-    )
+    assert owner.pool.bytes_in_use == owner.pool.registered_bytes
     [read] = read_serialized_rollout_group_handles([handle], reader)
     _assert_rollouts_equal(deserialize_rollout_group(read).rollouts, group.rollouts)
 

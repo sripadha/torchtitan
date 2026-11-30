@@ -41,7 +41,7 @@ from torchtitan.rl.rollout.types import (
     RolloutTurn,
     RolloutTurnID,
 )
-from torchtitan.rl.transport.rdma_object import RDMAImageFiles, RegisterRDMAObject
+from torchtitan.rl.transport.torch_transport_rdma import RDMAByteBuffers, RDMAImageFiles
 from torchtitan.tools.garbage_collector import GarbageCollector
 
 if TYPE_CHECKING:
@@ -390,9 +390,9 @@ class BaseRolloutWorker(Configurable, ABC):
     """Runs one rollout group in a rollout worker process, then scores it and computes its
     advantages. Subclasses implement `run_group`.
 
-    With `rdma_min_image_bytes` set, `register_rdma_object` (the actor system's RDMA
-    registration, e.g. `MonarchRDMAObject.register`) is required, and `run_group` keeps a group's
-    large image files in this worker (`RDMAImageFiles`).
+    With `rdma_min_image_bytes` set, `rdma_byte_buffers` (this worker's torch transport and
+    buffer pool, which its serialized groups share) is required, and `run_group` keeps a group's large
+    image files in this worker (`RDMAImageFiles`).
     """
 
     @dataclass(kw_only=True, slots=True)
@@ -407,14 +407,18 @@ class BaseRolloutWorker(Configurable, ABC):
         set `AdvantageEstimator.Config(should_std_normalize=True)` for standard GRPO."""
 
         rdma_min_image_bytes: int | None = None
-        """Keep each prompt image file of at least this many bytes in this worker as an RDMA
-        buffer, which generator rank 0 reads, instead of sending it in every `generate` call:
+        """Keep each prompt image file of at least this many bytes in this worker, in a buffer of
+        its torch transport pool (the one `rdma_min_group_bytes` uses), which generator rank 0
+        reads (NIXL), instead of sending it in every `generate` call:
             None (default): every file in the call.
             e.g. 5_000_000: files of >= 5 MB stay here, one buffer per file per group,
-            until the group's last `generate` call returns.
+            until the group's last `generate` call returns; then the buffer goes back to the
+            pool for later files and serialized groups.
         Each read is a round trip back to this worker, so only multi-MB files gain: across GB300
-        hosts with ibverbs, reading broke even with sending at ~2 MB per file, was ~2x faster
-        from 5 MB, and 2-6x slower below 1 MB (e.g. Geometry3K's ~15 KB files)."""
+        hosts with ibverbs and Monarch RDMA buffers (this knob's earlier transport), reading broke
+        even with sending at ~2 MB per file, was ~2x faster from 5 MB, and 2-6x slower below 1 MB
+        (e.g. Geometry3K's ~15 KB files). Needs NIXL in every rollout worker and in generator rank
+        0 of every generator, as `rdma_min_group_bytes` does."""
 
         rdma_min_group_bytes: int | None = None
         """Keep each training group whose serialized bytes (`serialize_rollout_group`) are at least this
@@ -440,8 +444,8 @@ class BaseRolloutWorker(Configurable, ABC):
         def __post_init__(self) -> None:
             if self.rdma_min_image_bytes is not None and self.rdma_min_image_bytes < 1:
                 raise ValueError(
-                    "rdma_min_image_bytes must be None or >= 1 (RDMABuffer rejects empty "
-                    f"buffers), got {self.rdma_min_image_bytes}"
+                    "rdma_min_image_bytes must be None or >= 1, got "
+                    f"{self.rdma_min_image_bytes}"
                 )
             if self.rdma_min_group_bytes is not None and self.rdma_min_group_bytes < 1:
                 raise ValueError(
@@ -453,15 +457,17 @@ class BaseRolloutWorker(Configurable, ABC):
         self,
         config: Config,
         *,
-        register_rdma_object: RegisterRDMAObject | None = None,
+        rdma_byte_buffers: RDMAByteBuffers | None = None,
     ) -> None:
-        if config.rdma_min_image_bytes is not None and register_rdma_object is None:
+        if config.rdma_min_image_bytes is not None and rdma_byte_buffers is None:
             raise ValueError(
-                "rdma_min_image_bytes is set, but no register_rdma_object was given: the "
-                "rollout worker must run in an actor system that provides RDMA."
+                "rdma_min_image_bytes is set, but no rdma_byte_buffers was given: the rollout "
+                "worker's actor must create this worker's torch transport buffers."
             )
         self._rdma_min_image_bytes = config.rdma_min_image_bytes
-        self._register_rdma_object = register_rdma_object
+        self._rdma_byte_buffers = (
+            rdma_byte_buffers if config.rdma_min_image_bytes is not None else None
+        )
         self.rubric: Rubric = config.rubric.build()
         self.advantage_estimator: AdvantageEstimator = config.advantage.build()
         # Created in start_process_metrics, so setup isn't counted as lag.
@@ -649,9 +655,9 @@ class MessageEnvRolloutWorker(BaseRolloutWorker):
         self,
         config: Config,
         *,
-        register_rdma_object: RegisterRDMAObject | None = None,
+        rdma_byte_buffers: RDMAByteBuffers | None = None,
     ) -> None:
-        super().__init__(config, register_rdma_object=register_rdma_object)
+        super().__init__(config, rdma_byte_buffers=rdma_byte_buffers)
         self._message_env_config = config.message_env
         self._token_env_config = config.token_env
 
@@ -697,8 +703,9 @@ class MessageEnvRolloutWorker(BaseRolloutWorker):
 
         # The siblings' prompts share the group's large image files.
         image_files = RDMAImageFiles(
-            register_rdma_object=self._register_rdma_object,
+            buffers=self._rdma_byte_buffers,
             min_bytes=self._rdma_min_image_bytes,
+            group_id=group_id,
         )
         # TODO(perf): siblings in a group share the first-turn prompt; tokenize it once per group and
         # reuse across the group_size rollouts (truest spot is the worker's first-turn render).
@@ -727,7 +734,7 @@ class MessageEnvRolloutWorker(BaseRolloutWorker):
             await asyncio.gather(*(env.close() for env in envs), return_exceptions=True)
             # The task group has waited for every rollout, so no generate call still reads
             # the group's image files.
-            await image_files.drop()
+            image_files.release()
         group = await self.make_scored_group(
             rollouts=[task.result() for task in tasks], sample=sample, group_id=group_id
         )
@@ -758,7 +765,7 @@ class MessageEnvRolloutWorker(BaseRolloutWorker):
                 with its `routing_session_id`.
             env: The env for this rollout; `run_group` closes it.
             image_files: The group's image files (`RDMAImageFiles`) that every prompt goes
-                through; `run_group` drops them.
+                through; `run_group` releases them.
             sampling: Sampling config for every generate call.
             group_id: The GRPO group id.
             rollout_id: Sibling index within the group; combined with the turn index into the
