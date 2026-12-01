@@ -271,6 +271,20 @@ def qwen38_flash_next_debugmodel_dist_moe_fsdp2_ep2() -> Trainer.Config:
     return apply_transforms(config, [DistMoeTransform()])
 
 
+def qwen38_flash_next_debugmodel_dist_moe_seed() -> Trainer.Config:
+    """Seed checkpoint config for the Flash-Next accelerator-graph golden.
+
+    The seed run disables parallelism, but the DistMuon policy keeps its EP2
+    expert layout and rejects the single-GPU model. The checkpoint is
+    model-only, so AdamW does not change the model it writes.
+    """
+    config = qwen38_flash_next_debugmodel_dist_moe_fsdp2_ep2()
+    config.optim.optimizer = OptimizersContainer.Config(
+        optimizers=[AdamW.Config(pattern=r".*", lr=8e-4)]
+    )
+    return config
+
+
 def gpt_oss_debugmodel_fsdp4_pp2_ep4_sac() -> Trainer.Config:
     # Varlen backpropagates through the lse the sinks consume only with FA4.
     config = gpt_oss_debugmodel(
@@ -366,12 +380,12 @@ def build_b200_tests_list() -> list[IntegrationTestDefinition]:
             test_name="qwen3_8_flash_next_dist_moe_fsdp_ep_accelerator_graph",
             ngpu=2,
             use_real_pg=True,
-            # TODO: add a B200 golden (checked bitwise against the same config
-            # run eagerly) so replay reusing stale state also fails. Blocked:
-            # the B200 lane stops at its pytest step on main
-            # (test_eager_dist_moe_recipe_supports_accelerator_graphs_with_pipeline_parallelism
-            # in tests/unit_tests/cpu/models/common/test_dist_moe.py), so no
-            # integration test runs to produce the golden.
+            # Step 4 replays the graph captured at step 3, so replay that
+            # reuses stale state changes the step-4 loss.
+            golden_numerics_path=(
+                "tests/assets/losses/real_pg/qwen3_8_flash_next_b200.txt"
+            ),
+            loss_compare_seed_config=qwen38_flash_next_debugmodel_dist_moe_seed,
         ),
         IntegrationTestDefinition(
             configs=[deepseek_v3_debugmodel_dist_moe_mxfp8_fsdp2_ep2_pp2],
